@@ -14,7 +14,7 @@ Functions:
 
 import re
 from collections.abc import Callable, Mapping
-from typing import Any, NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict, cast
 
 import scipy.stats
 from monaco import Case, Sim
@@ -122,17 +122,18 @@ def _validate_invar(name: str, details: object) -> Mapping[str, Any]:
             name,
             f"expected a dict, got {type(details).__name__}",
         )
-    if "dist" not in details:
+    spec = cast("Mapping[str, Any]", details)
+    if "dist" not in spec:
         raise InvalidInVarSpecError(name, "missing required key 'dist'")
-    if "params" not in details:
+    if "params" not in spec:
         raise InvalidInVarSpecError(name, "missing required key 'params'")
-    if details["dist"] != _CONST and not isinstance(details["params"], Mapping):
+    if spec["dist"] != _CONST and not isinstance(spec["params"], Mapping):
         raise InvalidInVarSpecError(
             name,
             "'params' must be a mapping of distribution kwargs, got "
-            f"{type(details['params']).__name__}",
+            f"{type(spec['params']).__name__}",
         )
-    return details
+    return spec
 
 
 def params_to_sim(sim: Sim, invars: Mapping[str, InVarSpec]) -> Sim:
