@@ -2,13 +2,19 @@
 
 from unittest.mock import Mock
 
+import pytest
+import scipy.stats
+
 from monaco_dict_utils.params_to_sim import (
+    DuplicateKeyError,
+    InvalidInVarSpecError,
+    UnknownDistributionError,
     _key,
     case_vals_to_dict,
     output_to_case,
-    outvals_to_dict,
     params_to_model,
     params_to_sim,
+    title_case,
 )
 
 
@@ -53,10 +59,104 @@ class TestParamsToSim:
 
         mock_sim.addInVar.assert_called_once_with(
             name="x",
-            dist="uniform",
+            dist=scipy.stats.uniform,
             distkwargs={"loc": 0.5, "scale": 0.5},
         )
         assert result == mock_sim
+
+    def test_distribution_with_plain_values(self):
+        mock_sim = Mock()
+
+        invars = {
+            "x": {
+                "dist": "uniform",
+                "params": {"loc": 0, "scale": 1},
+            },
+        }
+
+        params_to_sim(mock_sim, invars)
+
+        mock_sim.addInVar.assert_called_once_with(
+            name="x",
+            dist=scipy.stats.uniform,
+            distkwargs={"loc": 0, "scale": 1},
+        )
+
+    def test_distribution_object_passed_through(self):
+        mock_sim = Mock()
+
+        invars = {
+            "x": {
+                "dist": scipy.stats.norm,
+                "params": {"loc": 0, "scale": 1},
+            },
+        }
+
+        params_to_sim(mock_sim, invars)
+
+        assert mock_sim.addInVar.call_args.kwargs["dist"] is scipy.stats.norm
+
+    def test_nummap_and_seed_passed_through(self):
+        mock_sim = Mock()
+        nummap = {0: "a", 1: "b"}
+
+        invars = {
+            "x": {
+                "dist": "randint",
+                "params": {"low": 0, "high": 2},
+                "nummap": nummap,
+                "seed": 7,
+            },
+        }
+
+        params_to_sim(mock_sim, invars)
+
+        kwargs = mock_sim.addInVar.call_args.kwargs
+        assert kwargs["nummap"] == nummap
+        assert kwargs["seed"] == 7
+
+    def test_unknown_distribution_name(self):
+        mock_sim = Mock()
+
+        invars = {"x": {"dist": "not_a_dist", "params": {"loc": 0}}}
+
+        with pytest.raises(UnknownDistributionError, match="not_a_dist"):
+            params_to_sim(mock_sim, invars)
+
+    def test_spec_not_a_dict(self):
+        mock_sim = Mock()
+
+        with pytest.raises(InvalidInVarSpecError, match="expected a dict"):
+            params_to_sim(mock_sim, {"x": 5})
+
+    def test_spec_missing_dist(self):
+        mock_sim = Mock()
+
+        with pytest.raises(InvalidInVarSpecError, match="'dist'"):
+            params_to_sim(mock_sim, {"x": {"params": {"loc": 0}}})
+
+    def test_spec_missing_params(self):
+        mock_sim = Mock()
+
+        with pytest.raises(InvalidInVarSpecError, match="'params'"):
+            params_to_sim(mock_sim, {"x": {"dist": "uniform"}})
+
+    def test_spec_params_not_mapping_for_distribution(self):
+        mock_sim = Mock()
+
+        with pytest.raises(InvalidInVarSpecError, match="must be a mapping"):
+            params_to_sim(mock_sim, {"x": {"dist": "uniform", "params": 5}})
+
+    def test_colliding_names_raise(self):
+        mock_sim = Mock()
+
+        invars = {
+            "My Var": {"dist": "uniform", "params": {"loc": 0, "scale": 1}},
+            "my_var": {"dist": "_constant", "params": 5},
+        }
+
+        with pytest.raises(DuplicateKeyError, match="my_var"):
+            params_to_sim(mock_sim, invars)
 
     def test_constant_with_dict_params(self):
         mock_sim = Mock()
@@ -80,8 +180,6 @@ class TestParamsToSim:
         mock_sim = Mock()
         mock_param = Mock()
         mock_param.value = 42
-        # Mock items to return False for hasattr check
-        del mock_param.items
 
         invars = {
             "z": {
@@ -115,7 +213,7 @@ class TestParamsToSim:
 
         invars = {
             "dist_var": {
-                "dist": "normal",
+                "dist": "norm",
                 "params": {"loc": mock_param, "scale": mock_param},
             },
             "const_var": {
@@ -128,7 +226,7 @@ class TestParamsToSim:
 
         mock_sim.addInVar.assert_called_once_with(
             name="dist_var",
-            dist="normal",
+            dist=scipy.stats.norm,
             distkwargs={"loc": 1.0, "scale": 1.0},
         )
         mock_sim.addConstVal.assert_called_once_with(name="const_var", val=5)
@@ -140,12 +238,10 @@ class TestCaseValsToDict:
     def test_case_vals_to_dict(self):
         mock_case = Mock()
 
-        # Mock invals
         mock_inval = Mock()
         mock_inval.val = 10
         mock_case.invals = {"Input Value": mock_inval}
 
-        # Mock constvals
         mock_case.constvals = {"Const Value": 20}
 
         result = case_vals_to_dict(mock_case)
@@ -174,6 +270,17 @@ class TestCaseValsToDict:
 
         expected = ({"inputvaluespecial": 5, "constvalue": 15},)
         assert result == expected
+
+    def test_colliding_keys_raise(self):
+        mock_case = Mock()
+
+        mock_inval = Mock()
+        mock_inval.val = 5
+        mock_case.invals = {"My Var": mock_inval}
+        mock_case.constvals = {"my_var": 15}
+
+        with pytest.raises(DuplicateKeyError, match="my_var"):
+            case_vals_to_dict(mock_case)
 
 
 class TestOutputToCase:
@@ -213,6 +320,26 @@ class TestOutputToCase:
 
         mock_case.addOutVal.assert_not_called()
 
+    def test_identity_name_transform(self):
+        mock_case = Mock()
+        output = {"net_present_value": 2000}
+
+        output_to_case(mock_case, output, name_transform=str)
+
+        mock_case.addOutVal.assert_called_once_with(name="net_present_value", val=2000)
+
+    def test_custom_name_transform(self):
+        mock_case = Mock()
+        output = {"npv": 2000}
+
+        output_to_case(mock_case, output, name_transform=str.upper)
+
+        mock_case.addOutVal.assert_called_once_with(name="NPV", val=2000)
+
+    def test_title_case(self):
+        assert title_case("time_savings") == "Time_Savings"
+        assert title_case("profit") == "Profit"
+
 
 class TestParamsToModel:
     """Test the params_to_model function."""
@@ -239,6 +366,17 @@ class TestParamsToModel:
         mock_factory.assert_called_once_with(simple_param=20)
         assert result == mock_factory.return_value
 
+    def test_params_to_model_with_value_objects(self):
+        mock_factory = Mock(return_value=lambda x: x)
+        mock_param = Mock()
+        mock_param.value = 7
+
+        factory_vars = {"UI Param": mock_param}
+
+        params_to_model(mock_factory, factory_vars)
+
+        mock_factory.assert_called_once_with(ui_param=7)
+
     def test_params_to_model_mixed_values(self):
         mock_factory = Mock(return_value=lambda x: x)
         mock_param = Mock()
@@ -263,41 +401,10 @@ class TestParamsToModel:
 
         mock_factory.assert_called_once_with(complexkeyname=100)
 
+    def test_colliding_keys_raise(self):
+        mock_factory = Mock(return_value=lambda: None)
 
-class TestOutvalsToDict:
-    """Test the outvals_to_dict function."""
+        factory_vars = {"My Param": 1, "my_param": 2}
 
-    def test_outvals_to_dict(self):
-        mock_sim = Mock()
-
-        mock_outvar1 = Mock()
-        mock_outvar1.nums = [1, 2, 3]
-        mock_outvar2 = Mock()
-        mock_outvar2.nums = [4, 5, 6]
-
-        mock_sim.outvars = {"var1": mock_outvar1, "var2": mock_outvar2}
-
-        result = outvals_to_dict(mock_sim)
-
-        expected = {"var1": [1, 2, 3], "var2": [4, 5, 6]}
-        assert result == expected
-
-    def test_empty_outvars(self):
-        mock_sim = Mock()
-        mock_sim.outvars = {}
-
-        result = outvals_to_dict(mock_sim)
-
-        assert result == {}
-
-    def test_single_outvar(self):
-        mock_sim = Mock()
-
-        mock_outvar = Mock()
-        mock_outvar.nums = [10, 20, 30]
-        mock_sim.outvars = {"single_var": mock_outvar}
-
-        result = outvals_to_dict(mock_sim)
-
-        expected = {"single_var": [10, 20, 30]}
-        assert result == expected
+        with pytest.raises(DuplicateKeyError, match="my_param"):
+            params_to_model(mock_factory, factory_vars)
